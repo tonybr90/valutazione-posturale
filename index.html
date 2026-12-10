@@ -1,83 +1,216 @@
 <!DOCTYPE html>
-<html lang="it">
+<html lang='it'>
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Valutazione posturale - prototipo</title>
+<meta charset='UTF-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Valutazione posturale - prototipo 2</title>
 <style>
   body { margin: 0; background: #111; color: #fff; font-family: sans-serif; text-align: center; }
   #area { position: relative; display: inline-block; width: 100%; max-width: 640px; }
   video, canvas { width: 100%; display: block; }
   canvas { position: absolute; top: 0; left: 0; }
-  #info { padding: 12px; font-size: 1.2em; }
-  button { font-size: 1.1em; padding: 10px 20px; margin: 10px; }
+  #conto { position: absolute; top: 35%; left: 0; right: 0; font-size: 6em; font-weight: bold; text-shadow: 0 0 10px #000; }
+  #info { padding: 10px; font-size: 1.1em; }
+  #risultati { text-align: left; max-width: 640px; margin: 0 auto; padding: 10px 16px; line-height: 1.6; }
+  button, select { font-size: 1.05em; padding: 10px 14px; margin: 5px; }
 </style>
 </head>
 <body>
-<h3>Prototipo valutazione posturale</h3>
-<button id="avvia">Avvia fotocamera</button>
-<div id="area">
-  <video id="video" playsinline muted></video>
-  <canvas id="canvas"></canvas>
+<h3>Valutazione posturale - prototipo</h3>
+<div>
+  <button id='avvia'>Avvia fotocamera</button>
+  <button id='cambia'>Cambia camera</button>
 </div>
-<div id="info">In attesa...</div>
+<div>
+  <select id='vista'>
+    <option value='frontale'>Vista frontale</option>
+    <option value='posteriore'>Vista posteriore</option>
+    <option value='lat-dx'>Laterale destra</option>
+    <option value='lat-sx'>Laterale sinistra</option>
+  </select>
+  <button id='scatta'>Scatta foto (5 s)</button>
+  <button id='nuova'>Nuova foto</button>
+</div>
+<div id='area'>
+  <video id='video' playsinline muted></video>
+  <canvas id='canvas'></canvas>
+  <div id='conto'></div>
+</div>
+<div id='info'>In attesa...</div>
+<div id='risultati'></div>
 
-<script type="module">
-import { PoseLandmarker, FilesetResolver, DrawingUtils }
-  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+<script type='module'>
+import { PoseLandmarker, FilesetResolver, DrawingUtils } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
 
-const video = document.getElementById("video");
-const canvas = document.getElementById("canvas");
-const ctx = canvas.getContext("2d");
-const info = document.getElementById("info");
-let landmarker;
+const $ = id => document.getElementById(id);
+const video = $('video'), canvas = $('canvas'), ctx = canvas.getContext('2d');
+const info = $('info'), risultati = $('risultati'), conto = $('conto');
+let landmarker = null, stream = null, ultimo = null;
+let congelato = false, cicloAttivo = false, facing = 'environment';
+let W = 640, H = 480;
 
-function angolo(a, b, c) {
+// ---------- funzioni di calcolo ----------
+const R = x => Math.round(x * 10) / 10;
+const px = (p, i) => ({ x: p[i].x * W, y: p[i].y * H });
+const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+function ang(a, b, c) {
   const ab = { x: a.x - b.x, y: a.y - b.y };
   const cb = { x: c.x - b.x, y: c.y - b.y };
-  const dot = ab.x * cb.x + ab.y * cb.y;
-  const mod = Math.hypot(ab.x, ab.y) * Math.hypot(cb.x, cb.y);
-  return Math.round(Math.acos(dot / mod) * 180 / Math.PI);
+  const cos = (ab.x * cb.x + ab.y * cb.y) / (Math.hypot(ab.x, ab.y) * Math.hypot(cb.x, cb.y));
+  return Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
 }
 
-async function avvia() {
-  info.textContent = "Carico il modello...";
-  const fileset = await FilesetResolver.forVisionTasks(
-    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
-  landmarker = await PoseLandmarker.createFromOptions(fileset, {
-    baseOptions: {
-      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"
-    },
-    runningMode: "VIDEO",
-    numPoses: 1
-  });
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: "environment", width: 640, height: 480 }
+// inclinazione di una retta rispetto all'orizzontale (gradi, sempre positiva)
+function tilt(a, b) {
+  return Math.atan2(Math.abs(a.y - b.y), Math.abs(a.x - b.x)) * 180 / Math.PI;
+}
+
+function riga(titolo, valore) {
+  return '<div><b>' + titolo + ':</b> ' + valore + '</div>';
+}
+
+// confronto sinistra/destra: ps = punto sinistro del paziente, pd = destro
+function livello(nome, ps, pd, genere) {
+  const g = R(tilt(ps, pd));
+  if (g < 0.5) return riga(nome, 'in piano (' + g + '°)');
+  const lato = ps.y < pd.y ? 'sinistra' : 'destra';
+  const alto = genere === 'm' ? 'alto' : 'alta';
+  return riga(nome, lato + ' più ' + alto + ' di ' + g + '°');
+}
+
+// ---------- analisi ----------
+function analizza(p) {
+  const vista = $('vista').value;
+  let h = '<h3>Risultati - ' + $('vista').selectedOptions[0].text + '</h3>';
+
+  if (vista === 'frontale' || vista === 'posteriore') {
+    h += livello('Orecchie', px(p, 7), px(p, 8), 'm');
+    h += livello('Spalle', px(p, 11), px(p, 12), 'f');
+    h += livello('Bacino', px(p, 23), px(p, 24), 'm');
+    const mS = mid(px(p, 11), px(p, 12));
+    const mA = mid(px(p, 23), px(p, 24));
+    const inc = Math.atan2(mS.x - mA.x, mA.y - mS.y) * 180 / Math.PI;
+    if (Math.abs(inc) < 0.5) h += riga('Tronco', 'verticale');
+    else h += riga('Tronco', R(Math.abs(inc)) + '° inclinato verso il lato ' + (inc > 0 ? 'destro' : 'sinistro') + ' della foto');
+    const kd = R(180 - ang(px(p, 24), px(p, 26), px(p, 28)));
+    const ks = R(180 - ang(px(p, 23), px(p, 25), px(p, 27)));
+    h += riga('Asse ginocchio destro', kd + '° di scostamento da 180°');
+    h += riga('Asse ginocchio sinistro', ks + '° di scostamento da 180°');
+  } else {
+    const lat = vista === 'lat-dx';
+    const idx = lat ? [8, 12, 24, 26, 28] : [7, 11, 23, 25, 27];
+    const o = px(p, idx[0]), s = px(p, idx[1]), a = px(p, idx[2]);
+    const g = px(p, idx[3]), c = px(p, idx[4]);
+    const dir = p[0].x > p[idx[0]].x ? 1 : -1; // verso cui guarda il paziente
+    const avanti = (alto, basso) =>
+      Math.atan2((alto.x - basso.x) * dir, basso.y - alto.y) * 180 / Math.PI;
+    const fmt = v => R(Math.abs(v)) + '° ' + (v >= 0 ? 'in avanti' : 'indietro');
+    h += riga('Testa (orecchio sopra spalla)', fmt(avanti(o, s)));
+    h += riga('Tronco (spalla sopra anca)', fmt(avanti(s, a)));
+    h += riga('Anca rispetto alla caviglia', fmt(avanti(a, c)));
+    h += riga('Ginocchio rispetto alla caviglia', fmt(avanti(g, c)));
+    h += riga('Angolo del ginocchio', R(ang(a, g, c)) + '°');
+  }
+  h += '<p><small>Valori indicativi da una sola foto: servono per screening e confronto nel tempo, non per diagnosi. Tieni camera e posizione sempre uguali.</small></p>';
+  risultati.innerHTML = h;
+}
+
+// ---------- camera e modello ----------
+async function avviaCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false
   });
   video.srcObject = stream;
   await video.play();
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-  ciclo();
+  W = video.videoWidth;
+  H = video.videoHeight;
+  canvas.width = W;
+  canvas.height = H;
+}
+
+async function avvia() {
+  try {
+    if (!landmarker) {
+      info.textContent = 'Carico il modello...';
+      const fileset = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+      landmarker = await PoseLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task' },
+        runningMode: 'VIDEO',
+        numPoses: 1
+      });
+    }
+    await avviaCamera();
+    if (!cicloAttivo) { cicloAttivo = true; ciclo(); }
+  } catch (e) {
+    info.textContent = 'Errore: ' + e.message;
+  }
+}
+
+function disegna(p) {
+  const d = new DrawingUtils(ctx);
+  d.drawConnectors(p, PoseLandmarker.POSE_CONNECTIONS, { color: '#ffffff', lineWidth: 2 });
+  d.drawLandmarks(p, { radius: 3, color: '#00ff88' });
 }
 
 function ciclo() {
-  const risultato = landmarker.detectForVideo(video, performance.now());
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (risultato.landmarks.length > 0) {
-    const p = risultato.landmarks[0];
-    const disegno = new DrawingUtils(ctx);
-    disegno.drawLandmarks(p, { radius: 3, color: "#00ff88" });
-    disegno.drawConnectors(p, PoseLandmarker.POSE_CONNECTIONS, { color: "#ffffff" });
-    // anca destra 24, ginocchio destro 26, caviglia destra 28
-    info.textContent = "Angolo ginocchio destro: " + angolo(p[24], p[26], p[28]) + "°";
-  } else {
-    info.textContent = "Nessun corpo rilevato";
+  if (congelato) { cicloAttivo = false; return; }
+  if (video.videoWidth > 0) {
+    const r = landmarker.detectForVideo(video, performance.now());
+    ctx.clearRect(0, 0, W, H);
+    if (r.landmarks.length > 0) {
+      ultimo = r.landmarks[0];
+      disegna(ultimo);
+      info.textContent = 'Live - angolo ginocchio destro: ' + Math.round(ang(px(ultimo, 24), px(ultimo, 26), px(ultimo, 28))) + '°';
+    } else {
+      ultimo = null;
+      info.textContent = 'Nessun corpo rilevato';
+    }
   }
   requestAnimationFrame(ciclo);
 }
 
-document.getElementById("avvia").addEventListener("click", avvia);
+// ---------- scatto ----------
+function scatta() {
+  if (!landmarker || congelato) return;
+  let n = 5;
+  conto.textContent = n;
+  const t = setInterval(() => {
+    n--;
+    if (n > 0) { conto.textContent = n; return; }
+    clearInterval(t);
+    conto.textContent = '';
+    congela();
+  }, 1000);
+}
+
+function congela() {
+  if (!ultimo) { info.textContent = 'Nessun corpo rilevato, riprova'; return; }
+  congelato = true;
+  const p = ultimo;
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(video, 0, 0, W, H);
+  disegna(p);
+  info.textContent = 'Foto scattata';
+  analizza(p);
+}
+
+function nuova() {
+  congelato = false;
+  risultati.innerHTML = '';
+  ctx.clearRect(0, 0, W, H);
+  if (landmarker && !cicloAttivo) { cicloAttivo = true; ciclo(); }
+}
+
+$('avvia').addEventListener('click', avvia);
+$('scatta').addEventListener('click', scatta);
+$('nuova').addEventListener('click', nuova);
+$('cambia').addEventListener('click', async () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  if (stream) { try { await avviaCamera(); } catch (e) { info.textContent = 'Errore: ' + e.message; } }
+});
 </script>
 </body>
 </html>
